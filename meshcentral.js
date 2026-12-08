@@ -3295,14 +3295,41 @@ function CreateMeshCentralServer(config, args) {
 
     obj.meshAgentsArchitectureNumbers = require('./agenttypes')();
 
+    // Onix: CI signs the pinned Windows agent release files with Azure Artifact Signing and ships them in
+    // "agents/presigned", listed in "agents/presigned-agents.json" with the signed file's SHA-256 and the SHA-384
+    // of the release file it was made from. While that release file is the active source for a name, the
+    // pre-signed copy is served as is, so the server's self-signed signature never replaces it. Any other
+    // source (a newer release, a custom manifest) or a hash mismatch falls back to server signing.
+    obj.getPresignedAgent = function (name, sourcePath) {
+        if (obj.presignedAgents == null) {
+            obj.presignedAgents = {};
+            var manifest = null;
+            try { manifest = JSON.parse(obj.fs.readFileSync(obj.path.join(__dirname, 'agents', 'presigned-agents.json'), 'utf8')); } catch (ex) { }
+            const files = ((manifest != null) && (typeof manifest.files == 'object')) ? manifest.files : {};
+            for (var fileName in files) {
+                const entry = files[fileName], filePath = obj.path.join(__dirname, 'agents', 'presigned', fileName);
+                if ((fileName != obj.path.basename(fileName)) || (entry == null) || !/^[0-9a-f]{64}$/.test(entry.sha256) || !/^[0-9a-f]{96}$/.test(entry.sourceSha384)) { continue; }
+                var actual = null;
+                try { actual = obj.crypto.createHash('sha256').update(obj.fs.readFileSync(filePath)).digest('hex'); } catch (ex) { }
+                if (actual === entry.sha256) { obj.presignedAgents[fileName] = { path: filePath, sourceSha384: entry.sourceSha384 }; }
+                else { console.log('WARNING: Pre-signed agent ' + fileName + ' does not match presigned-agents.json, the server will sign it instead.'); }
+            }
+        }
+        const presigned = obj.presignedAgents[name];
+        if ((presigned == null) || (typeof sourcePath != 'string')) { return null; }
+        var sourceSha384 = null;
+        try { sourceSha384 = obj.crypto.createHash('sha384').update(obj.fs.readFileSync(sourcePath)).digest('hex'); } catch (ex) { }
+        return (sourceSha384 === presigned.sourceSha384) ? presigned.path : null;
+    }
+
     // Sign windows agents
     obj.signMeshAgents = function (domain, func) {
         // Setup the domain is specified
         var objx = domain, suffix = '';
         if (domain.id == '') { objx = obj; } else { suffix = '-' + domain.id; objx.meshAgentBinaries = {}; }
         // Published when the pass ends: a table built during a later pass must not see a half-filled map.
-        const signedSources = {};
-        const done = function () { objx.signedAgentSources = signedSources; func(); };
+        const signedSources = {}, presignedPaths = {};
+        const done = function () { objx.signedAgentSources = signedSources; objx.presignedAgentPaths = presignedPaths; func(); };
 
         // Check if a custom agent signing certificate is available
         var agentSignCertInfo = require('./authenticode.js').loadCertificates([obj.path.join(obj.datapath, 'agentsigningcert.pem')]);
@@ -3369,6 +3396,11 @@ function CreateMeshCentralServer(config, args) {
                 agentpath = obj.getAgentBinaryPath(obj.meshAgentsArchitectureNumbers[archid].base || obj.meshAgentsArchitectureNumbers[archid].localname);
                 var agentpath2 = obj.path.join(obj.datapath, 'agents' + suffix, obj.meshAgentsArchitectureNumbers[archid].localname);
                 if (obj.fs.existsSync(agentpath2)) { agentpath = agentpath2; delete obj.meshAgentsArchitectureNumbers[archid].codesign; } // If the agent is present in "meshcentral-data/agents", use that one instead.
+                else if ((obj.meshAgentsArchitectureNumbers[archid].base == null) && (obj.getPresignedAgent(obj.meshAgentsArchitectureNumbers[archid].localname, agentpath) != null)) {
+                    // Onix: pre-signed in CI from this exact release file. Serve it as is, never re-sign it.
+                    presignedPaths[archid] = obj.getPresignedAgent(obj.meshAgentsArchitectureNumbers[archid].localname, agentpath);
+                    signNextAgent(); return;
+                }
                 else if (obj.meshAgentsArchitectureNumbers[archid].base != null) { merged = obj.path.join(serverSignedAgentsPath, obj.meshAgentsArchitectureNumbers[archid].localname + '.tmp'); }
             } else {
                 // When processing an extra domain, only load agents that are specific to that domain
@@ -3731,7 +3763,9 @@ function CreateMeshCentralServer(config, args) {
             } else if (domain.id == '') {
                 // Load all agents when processing the default domain
                 agentpath = obj.getAgentBinaryPath(obj.meshAgentsArchitectureNumbers[archid].base || obj.meshAgentsArchitectureNumbers[archid].localname);
-                if (obj.meshAgentsArchitectureNumbers[archid].unsigned !== true) {
+                if ((obj.meshAgentsArchitectureNumbers[archid].unsigned !== true) && ((obj.presignedAgentPaths || {})[archid] != null)) {
+                    agentpath = obj.presignedAgentPaths[archid]; // Onix: pre-signed in CI by the last signing pass, ahead of older server-signed copies.
+                } else if (obj.meshAgentsArchitectureNumbers[archid].unsigned !== true) {
                     const agentpath2 = obj.path.join(obj.datapath, 'signedagents' + suffix, obj.meshAgentsArchitectureNumbers[archid].localname);
                     // A failed signing attempt must not reuse a copy from another release.
                     if (agentpath && obj.fs.existsSync(agentpath2) && ((obj.signedAgentSources || {})[archid] === agentpath)) { agentpath = agentpath2; }

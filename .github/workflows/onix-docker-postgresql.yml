@@ -12,12 +12,198 @@ env:
   image_name: ghcr.io/${{ github.repository_owner }}/meshcentral
 
 jobs:
+  # Downloads the pinned Windows agent release files (agents/agent-defaults.json), signs them with Azure Artifact
+  # Signing (Onix informatika d.o.o.) and ships them in agents/presigned, so the server serves them as is instead
+  # of re-signing them with its self-signed certificate. See docs/onix-agent-signing.md.
+  # GitHub-hosted runner on purpose: this fork is public, so self-hosted runners stay out of it. The runner
+  # never holds a key or secret; it only gets a short-lived OIDC token for the master-only environment.
+  sign-agents:
+    name: Sign Windows agents
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: windows-2025
+    environment: meshcentral-signing
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 20
+    env:
+      AZURE_CORE_OUTPUT: none
+      AGENT_FILES: MeshService.exe MeshService64.exe MeshServiceARM64.exe
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check signing configuration
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT_NAME: ${{ vars.ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+              'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT_NAME', 'ARTIFACT_SIGNING_CERTIFICATE_PROFILE')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing meshcentral-signing environment variable: $name"
+            }
+          }
+          $endpoint = [Uri]$env:ARTIFACT_SIGNING_ENDPOINT
+          if ($endpoint.Scheme -ne 'https' -or $endpoint.Host -notmatch '^[a-z]+\.codesigning\.azure\.net$' -or
+              $endpoint.AbsolutePath -ne '/' -or $endpoint.Query -or $endpoint.Fragment -or $endpoint.UserInfo -or
+              -not $endpoint.IsDefaultPort) { throw 'Invalid Artifact Signing endpoint.' }
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Where-Object { [version]$_.Directory.Parent.Name -ge [version]'10.0.22621.0' } |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'No supported x64 Windows SDK SignTool on the runner.' }
+          "ONIX_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+
+      - name: Download pinned agent releases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $defaults = Get-Content -LiteralPath 'agents/agent-defaults.json' -Raw | ConvertFrom-Json
+          New-Item -ItemType Directory -Path 'agents/presigned' | Out-Null
+          $sources = [ordered]@{}
+          foreach ($name in $env:AGENT_FILES -split ' ') {
+            $pins = @(foreach ($release in $defaults.releases) { foreach ($file in $release.files) { if ($file.filename -ceq $name) { [pscustomobject]@{ Release = $release; File = $file } } } })
+            if ($pins.Count -ne 1) { throw "Expected exactly one pin for $name in agents/agent-defaults.json, found $($pins.Count)." }
+            $release = $pins[0].Release; $file = $pins[0].File
+            if ($release.repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $release.tag -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' -or
+                $file.asset -notmatch '^[A-Za-z0-9_.-]+$' -or $file.sha384 -notmatch '^[0-9a-f]{96}$') { throw "Invalid pin for $name." }
+            $path = "agents/presigned/$name"
+            Invoke-WebRequest -Uri "https://github.com/$($release.repository)/releases/download/$($release.tag)/$($file.asset)" -OutFile $path
+            $sha384 = (Get-FileHash -LiteralPath $path -Algorithm SHA384).Hash.ToLowerInvariant()
+            if ((Get-Item -LiteralPath $path).Length -ne $file.size -or $sha384 -cne $file.sha384) { throw "$name does not match its pin." }
+            $sources[$name] = [ordered]@{ repository = $release.repository; tag = $release.tag; sourceSha384 = $sha384 }
+            "$name <- $($release.repository)@$($release.tag)"
+          }
+          $sources | ConvertTo-Json | Set-Content -LiteralPath "$env:RUNNER_TEMP/agent-sources.json" -Encoding utf8NoBOM
+
+      - name: Prepare pinned signing client
+        shell: pwsh
+        env:
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT_NAME: ${{ vars.ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'signing'
+          New-Item -ItemType Directory -Path $tools | Out-Null
+          $package = Join-Path $tools 'client.zip'
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.128/microsoft.artifactsigning.client.1.0.128.nupkg' -OutFile $package
+          if ((Get-FileHash $package -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+              '74bd7d27e6ce1051409c38d9b46bc8df0400ecd643d51ffbf2ac00869061e40b') {
+            throw 'Artifact Signing client hash mismatch.'
+          }
+          Expand-Archive -LiteralPath $package -DestinationPath (Join-Path $tools 'client')
+          @{
+            Endpoint = $env:ARTIFACT_SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:ARTIFACT_SIGNING_ACCOUNT_NAME
+            CertificateProfileName = $env:ARTIFACT_SIGNING_CERTIFICATE_PROFILE
+            CorrelationId = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            # Only the job's own Azure CLI login; never a managed identity or interactive credential.
+            ExcludeCredentials = @('EnvironmentCredential', 'WorkloadIdentityCredential',
+              'ManagedIdentityCredential', 'SharedTokenCacheCredential', 'VisualStudioCredential',
+              'VisualStudioCodeCredential', 'AzurePowerShellCredential', 'AzureDeveloperCliCredential',
+              'InteractiveBrowserCredential')
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $tools 'metadata.json') -Encoding utf8
+          "ONIX_SIGNING_TOOLS=$tools" >> $env:GITHUB_ENV
+
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign agents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = $env:AGENT_FILES -split ' ' | ForEach-Object { "agents/presigned/$_" }
+          & $env:ONIX_SIGNTOOL sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 `
+            /dlib "$env:ONIX_SIGNING_TOOLS\client\bin\x64\Azure.CodeSigning.Dlib.dll" /dmdf "$env:ONIX_SIGNING_TOOLS\metadata.json" `
+            /d 'Onix MeshCentral Agent' $files
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact Signing failed.' }
+
+      - name: Verify signatures and write manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sources = Get-Content -LiteralPath "$env:RUNNER_TEMP/agent-sources.json" -Raw | ConvertFrom-Json
+          $manifest = [ordered]@{ signedAt = (Get-Date).ToUniversalTime().ToString('o'); commit = $env:GITHUB_SHA; files = [ordered]@{} }
+          foreach ($file in $env:AGENT_FILES -split ' ') {
+            $path = "agents/presigned/$file"
+            & $env:ONIX_SIGNTOOL verify /pa /tw $path
+            if ($LASTEXITCODE -ne 0) { throw "Signature or timestamp verification failed for $file." }
+            $signature = Get-AuthenticodeSignature -LiteralPath $path
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) { throw "$file needs a valid, timestamped signature." }
+            # Same publisher rule as OnixSqlBackup's updater: O=Onix informatika d.o.o., C=HR.
+            $subject = $signature.SignerCertificate.SubjectName
+            $org = $null; $country = $null
+            foreach ($rdn in $subject.EnumerateRelativeDistinguishedNames()) {
+              if ($rdn.HasMultipleElements) { continue }
+              switch ($rdn.GetSingleElementType().Value) {
+                '2.5.4.10' { $org = $rdn.GetSingleElementValue() }
+                '2.5.4.6' { $country = $rdn.GetSingleElementValue() }
+              }
+            }
+            if ("$org".Trim() -ne 'Onix informatika d.o.o.' -or "$country".Trim() -ne 'HR') {
+              throw "$file is not signed by Onix informatika d.o.o. (HR): $($signature.SignerCertificate.Subject)"
+            }
+            $source = $sources.$file
+            $manifest.files[$file] = [ordered]@{
+              sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+              repository = $source.repository; tag = $source.tag; sourceSha384 = $source.sourceSha384
+            }
+          }
+          $manifest | ConvertTo-Json | Set-Content -LiteralPath 'agents/presigned-agents.json' -Encoding utf8NoBOM
+          Get-Content 'agents/presigned-agents.json'
+
+      - name: Remove signing tools and Azure session
+        if: always()
+        shell: pwsh
+        run: |
+          az logout 2>$null
+          az account clear 2>$null
+          if ($env:ONIX_SIGNING_TOOLS) { Remove-Item -LiteralPath $env:ONIX_SIGNING_TOOLS -Recurse -Force -ErrorAction SilentlyContinue }
+
+      - name: Upload signed agents
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: signed-agents
+          path: |
+            agents/presigned/MeshService.exe
+            agents/presigned/MeshService64.exe
+            agents/presigned/MeshServiceARM64.exe
+            agents/presigned-agents.json
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     name: Build PostgreSQL image
+    needs: sign-agents
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      - name: Use signed agents
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: signed-agents
+          path: agents
+
+      - name: Check signed agents
+        run: |
+          set -euo pipefail
+          test -s agents/presigned-agents.json
+          jq -r '.files | to_entries[] | "\(.value.sha256)  agents/presigned/\(.key)"' agents/presigned-agents.json | sha256sum -c -
 
       - name: Set image tags
         id: image_meta
