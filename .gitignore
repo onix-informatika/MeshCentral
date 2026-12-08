@@ -314,3 +314,6 @@ __pycache__/
 docs/__pycache__/
 docs/env/
 docker-compose.yaml
+# Onix: written by CI into the image only
+agents/presigned-agents.json
+agents/presigned/
