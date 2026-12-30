@@ -4787,9 +4787,14 @@
                     }
                 }
 
+                // Get the empty device groups to display, we need to do this because users can add devices to these at any time.
+                var emptyMeshes = [];
+                if ((sort == 0) && (Q('DevFilterSelect').value == 0) && (view < 3)) { emptyMeshes = getEmptyMeshesToDisplay(displayedMeshes).sort(nameSort); }
+                if ((view == 2) && (r == '') && (emptyMeshes.length > 0)) { view = 1; } // Only empty groups, there are no device rows to put in a table
+
                 // If there is nothing to display, explain the problem
                 var viewNothing = false;
-                if ((r == '') && (nodes.length > 0) && ((Q('SearchInput').value != '') || (Q('DevFilterSelect').value != 0))) {
+                if ((r == '') && (emptyMeshes.length == 0) && (nodes.length > 0) && ((Q('SearchInput').value != '') || (Q('DevFilterSelect').value != 0))) {
                     viewNothing = true;
                     if (sort == 3) {
                         r = '<div style="margin:30px">' + "No devices are included in any groups, click on a device's \"Groups\" to add to a group." + '</div>';
@@ -4800,46 +4805,45 @@
 
                 if ((view == 1) && (c == 2)) r += '<td><div style=width:301px></div></td>'; // Adds device padding
 
-                // Display all empty device groups, we need to do this because users can add devices to these at any time.
-                if ((sort == 0) && ((Q('SearchInput').value == '') && (Q('DevFilterSelect').value == 0)) && (view < 3)) {
-                    var deviceHeaderId2 = deviceHeaderId, sortedMeshes = [];
-                    for (var i in meshes) { sortedMeshes.push(meshes[i]); }
-                    sortedMeshes.sort(nameSort);
-                    for (var i in sortedMeshes) {
-                        var mesh = sortedMeshes[i], meshrights = GetMeshRights(mesh);
-                        if (displayedMeshes[mesh._id] == null) {
-                            if ((current != '') && (r != '')) { r += '</tr></table>'; }
-                            r += '<table style=width:100%;padding-top:4px cellpadding=0 cellspacing=0><tr><td colspan=3 class=DevSt>';
+                // Display the empty device groups
+                if (emptyMeshes.length > 0) {
+                    var deviceHeaderId2 = deviceHeaderId, searchPartial = isDeviceSearchPartial();
+                    for (var i in emptyMeshes) {
+                        var mesh = emptyMeshes[i], meshrights = GetMeshRights(mesh);
+                        if ((current != '') && (r != '')) { r += '</tr></table>'; }
+                        r += '<table style=width:100%;padding-top:4px cellpadding=0 cellspacing=0><tr><td colspan=3 class=DevSt>';
 
-                            // Collapsing header & start collapsing area
-                            deviceHeaderId2++;
-                            var collapsed = CollapsedGroups[mesh._id];
-                            r += '<img class=collapseImage cmenu=expandAllContextMenu id="DevxColImg' + deviceHeaderId2 + '" src=images/c' + ((collapsed === true)?'1':'2') + '.png height=8 width=8 style=margin-left:2px;margin-right:2px;cursor:pointer onclick=toggleCollapseGroup("' + deviceHeaderId2 + '","' + mesh._id + '")></img>'; // Collapse action
+                        // Collapsing header & start collapsing area
+                        deviceHeaderId2++;
+                        var collapsed = CollapsedGroups[mesh._id];
+                        r += '<img class=collapseImage cmenu=expandAllContextMenu id="DevxColImg' + deviceHeaderId2 + '" src=images/c' + ((collapsed === true)?'1':'2') + '.png height=8 width=8 style=margin-left:2px;margin-right:2px;cursor:pointer onclick=toggleCollapseGroup("' + deviceHeaderId2 + '","' + mesh._id + '")></img>'; // Collapse action
 
-                            r += '<span id=MxMESH style=cursor:pointer onclick=gotoMesh("' + mesh._id + '")>' + EscapeHtml(mesh.name) + '</span><span>';
-                            r += getMeshActions(mesh, meshrights);
-                            r += '</span></td></tr><tr>';
-                            if (mesh.mtype == 1) {
-                                r += '<td><div style=padding:10px><i>' + "No Intel&reg; AMT devices in this device group";
-                                if (((meshrights & 4) != 0) && ((userinfo.siteadmin == 0xFFFFFFFF) || ((userinfo.siteadmin & 4096) == 0))) { r += ', <a href=# style=cursor:pointer onclick=\'return addDeviceToMesh("' + mesh._id + '")\'>' + "add one" + '</a>'; }
-                            } else if (mesh.mtype == 2) {
-                                r += '<td><div id=DevxCol' + deviceHeaderId2 + ((collapsed === true)?' style=display:none':'') + '>'; // Open collapse div
-                                r += '<div style=padding:10px><i>' + "No devices in this device group";
-                                if (((meshrights & 4) != 0) && ((userinfo.siteadmin == 0xFFFFFFFF) || ((userinfo.siteadmin & 4096) == 0))) { r += ', <a href=# style=cursor:pointer onclick=\'return addAgentToMesh("' + mesh._id + '")\'>' + "add one" + '</a>'; }
-                            } else if (mesh.mtype == 3) {
-                                r += '<td><div id=DevxCol' + deviceHeaderId2 + ((collapsed === true)?' style=display:none':'') + '>'; // Open collapse div
-                                r += '<div style=padding:10px><i>' + "No local devices in this device group";
-                                if (((meshrights & 4) != 0) && ((userinfo.siteadmin == 0xFFFFFFFF) || ((userinfo.siteadmin & 4096) == 0))) { r += ', <a href=# style=cursor:pointer onclick=\'return addLocalDeviceToMesh("' + mesh._id + '")\'>' + "add one" + '</a>'; }
-                            } else if (mesh.mtype == 4) {
-                                r += '<td><div id=DevxCol' + deviceHeaderId2 + ((collapsed === true)?' style=display:none':'') + '>'; // Open collapse div
-                                r += '<div style=padding:10px><i>' + "No devices in this device group";
-                            }
-                            r += '.</i></div></td>';
-                            r += '</div>'; // End collapsing area
-
-                            current = mesh._id;
-                            count++;
+                        r += '<span id=MxMESH style=cursor:pointer onclick=gotoMesh("' + mesh._id + '")>' + EscapeHtml(mesh.name) + '</span><span>';
+                        r += getMeshActions(mesh, meshrights);
+                        r += '</span></td></tr><tr>';
+                        if (searchPartial) {
+                            r += '<td><div id=DevxCol' + deviceHeaderId2 + ((collapsed === true) ? ' style=display:none' : '') + '>'; // Open collapse div
+                            r += '<div style=padding:10px><i>' + "No devices matching this search.";
+                        } else if (mesh.mtype == 1) {
+                            r += '<td><div style=padding:10px><i>' + "No Intel&reg; AMT devices in this device group";
+                            if (((meshrights & 4) != 0) && ((userinfo.siteadmin == 0xFFFFFFFF) || ((userinfo.siteadmin & 4096) == 0))) { r += ', <a href=# style=cursor:pointer onclick=\'return addDeviceToMesh("' + mesh._id + '")\'>' + "add one" + '</a>'; }
+                        } else if (mesh.mtype == 2) {
+                            r += '<td><div id=DevxCol' + deviceHeaderId2 + ((collapsed === true)?' style=display:none':'') + '>'; // Open collapse div
+                            r += '<div style=padding:10px><i>' + "No devices in this device group";
+                            if (((meshrights & 4) != 0) && ((userinfo.siteadmin == 0xFFFFFFFF) || ((userinfo.siteadmin & 4096) == 0))) { r += ', <a href=# style=cursor:pointer onclick=\'return addAgentToMesh("' + mesh._id + '")\'>' + "add one" + '</a>'; }
+                        } else if (mesh.mtype == 3) {
+                            r += '<td><div id=DevxCol' + deviceHeaderId2 + ((collapsed === true)?' style=display:none':'') + '>'; // Open collapse div
+                            r += '<div style=padding:10px><i>' + "No local devices in this device group";
+                            if (((meshrights & 4) != 0) && ((userinfo.siteadmin == 0xFFFFFFFF) || ((userinfo.siteadmin & 4096) == 0))) { r += ', <a href=# style=cursor:pointer onclick=\'return addLocalDeviceToMesh("' + mesh._id + '")\'>' + "add one" + '</a>'; }
+                        } else if (mesh.mtype == 4) {
+                            r += '<td><div id=DevxCol' + deviceHeaderId2 + ((collapsed === true)?' style=display:none':'') + '>'; // Open collapse div
+                            r += '<div style=padding:10px><i>' + "No devices in this device group";
                         }
+                        r += (searchPartial ? '' : '.') + '</i></div></td>';
+                        r += '</div>'; // End collapsing area
+
+                        current = mesh._id;
+                        count++;
                     }
                 }
 
@@ -6732,6 +6736,43 @@
 
             if (negate) { var allIds = []; for (var d in nodes) { allIds.push(d); } return allIds.filter(function(d) { return r.indexOf(d) < 0; }); }
             return r;
+        }
+
+        // Returns true if a device group matches a single search term. Only group name terms can match, a group has no device properties.
+        function doesMeshMatchFilter(mesh, x) {
+            var negate = x.startsWith('!'), name = mesh.name.toLowerCase(), search = null;
+            if (negate) { x = x.substring(1); }
+            if (x.startsWith('group:')) { search = x.substring('group:'.length); }
+            else if (x.startsWith('g:')) { search = x.substring('g:'.length); }
+            else if ((features2 & 0x10000000) && (x != '') && (x != '*') && !(/^(user|u|ip|tag|t|atag|a|os|amt|desc|connectivity|c|wsc):/.test(x))) { search = x; } // Search bar also finds by group name
+            if (search == null) return false;
+            return (name.indexOf(search) >= 0) != negate;
+        }
+
+        // Returns true if a device group matches the search box, same comma/or/and rules as parseSearchOrInput().
+        function doesMeshMatchSearch(mesh, x) {
+            return x.split(',').some(function (part) {
+                return part.split(' ' + "or" + ' ').some(function (s) {
+                    s = s.trim();
+                    return (s != '') && s.split(' ' + "and" + ' ').every(function (term) { return doesMeshMatchFilter(mesh, term); });
+                });
+            });
+        }
+
+        // Returns the device groups to display without devices. When searching, only groups that match the search and have no loaded devices.
+        function getEmptyMeshesToDisplay(displayedMeshes) {
+            var r = [], x = Q('SearchInput').value.toLowerCase().trim(), used = {};
+            if (x != '') { for (var i in nodes) { used[nodes[i].meshid] = 1; } }
+            for (var i in meshes) {
+                if ((displayedMeshes[meshes[i]._id] != null) || (used[meshes[i]._id] != null)) continue;
+                if ((x == '') || doesMeshMatchSearch(meshes[i], x)) { r.push(meshes[i]); }
+            }
+            return r;
+        }
+
+        // When searching a paged device list, a group without loaded devices may still have devices that the server did not send.
+        function isDeviceSearchPartial() {
+            return (Q('SearchInput').value.trim() != '') && (((serverinfo != null) && (serverinfo.maxdeviceview != null) && (deviceServerFilter != '')) || ((devicePagingState != null) && (devicePagingState.total > devicePagingState.limit)));
         }
 
         // When the server pages the device list (maxDeviceView), plain name filters are sent to the server so they
