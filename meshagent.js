@@ -34,6 +34,22 @@ function isAgentConnectionAllowedByEnrollmentPolicy(settings, domain, ip, nodeEx
     return true;
 }
 
+// Call onTimeout once if nothing is received on the socket for timeoutMs, checked every tenth of that time.
+// socket.setTimeout() can't be used for this: it is also reset by data we send, so with agentPing or agentPong
+// set below the idle timeout, an agent that stopped responding would never be disconnected.
+function startReceiveTimeout(socket, timeoutMs, onTimeout) {
+    var lastBytesRead = socket.bytesRead, lastReceiveTime = process.hrtime.bigint();
+    const timer = setInterval(function () {
+        const now = process.hrtime.bigint();
+        if (socket.bytesRead !== lastBytesRead) { lastBytesRead = socket.bytesRead; lastReceiveTime = now; return; }
+        if (Number(now - lastReceiveTime) < (timeoutMs * 1000000)) return;
+        clearInterval(timer);
+        onTimeout();
+    }, Math.max(1, Math.floor(timeoutMs / 10)));
+    socket.once('close', function () { clearInterval(timer); });
+}
+module.exports.startReceiveTimeout = startReceiveTimeout;
+
 // Construct a MeshAgent object, called upon connection
 module.exports.CreateMeshAgent = function (parent, db, ws, req, args, domain) {
     const forge = parent.parent.certificateOperations.forge;
@@ -55,7 +71,7 @@ module.exports.CreateMeshAgent = function (parent, db, ws, req, args, domain) {
 	
     obj.nonce = parent.crypto.randomBytes(48).toString('binary');
     //ws._socket.setKeepAlive(true, 240000); // Set TCP keep alive, 4 minutes
-    if (args.agentidletimeout != 0) { ws._socket.setTimeout(args.agentidletimeout, function () { obj.close(1); }); } // Inactivity timeout of 2:30 minutes, by default agent will WebSocket ping every 2 minutes and server will pong back.
+    if (args.agentidletimeout != 0) { startReceiveTimeout(ws._socket, args.agentidletimeout, function () { obj.close(1); }); } // Inactivity timeout of 2:30 minutes, by default agent will WebSocket ping every 2 minutes and server will pong back.
     //obj.nodeid = null;
     //obj.meshid = null;
     //obj.dbNodeKey = null;
